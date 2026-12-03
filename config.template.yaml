@@ -1,0 +1,66 @@
+device:
+  serial: ""
+  stay_awake: true
+  connect_timeout: 20
+
+host_app:
+  package: "com.dmtrinc.testcheo12"
+  activity: "com.dmtrinc.testcheo12/.MainActivity"
+  my_app_name: "Ví Nhà Mình"
+  my_app_package: "com.vinhamimh.vi_nha_minh"
+  google_email: ""
+
+session:
+  daily_target: 50
+  min_test_seconds: 36
+  max_test_seconds: 48
+  step_delay_min: 1.8
+  step_delay_max: 4.0
+  auto_install_new: true
+  max_installs_per_run: 40
+  install_wait_timeout: 75
+  dry_run: false
+
+safety:
+  forbidden_keywords:
+    - "premium"
+    - "vip"
+    - "nâng cấp"
+    - "upgrade"
+    - "subscribe"
+    - "gói cước"
+    - "mua ngay"
+    - "mua gói"
+    - "thanh toán"
+    - "checkout"
+    - "restore"
+    - "khôi phục"
+    - "xóa tài khoản"
+    - "delete account"
+    - "đăng xuất"
+    - "log out"
+    - "sign out"
+    - "gỡ cài đặt"
+    - "uninstall"
+  ignore_packages:
+    - "com.vinhamimh.vi_nha_minh"
+    - "com.dmtrinc.testcheo12"
+    - "com.android.vending"
+    - "com.google.android.photopicker"
+
+screenshots:
+  device_dir: "/sdcard/Pictures/TestCheo"
+  temp_device_dir: "/data/local/tmp/testcheo"
+  local_archive_dir: ""
+  min_dhash_distance: 8
+
+report:
+  gemini_api_key: ""
+  gemini_model: "gemini-2.5-flash"
+  include_cross_test_invite: true
+  cross_test_invites:
+    - "Nhờ bác test chéo giúp em app Ví Nhà Mình với ạ!"
+    - "Mình đã test kỹ hôm nay, nhờ bạn test lại giúp app Ví Nhà Mình nhé."
+    - "Bác rảnh ghé test giúp em Ví Nhà Mình với nha, cảm ơn bác!"
+    - "Ủng hộ test chéo giúp mình app Ví Nhà Mình đủ 14 ngày nhé bạn."
+    - "Mong bác test lại giúp mình app Ví Nhà Mình để cùng đủ điều kiện lên store ạ."
