@@ -39,23 +39,24 @@ def setup_logging() -> None:
 
 
 def cmd_status() -> None:
+    db = TestDatabase()
+    payload: dict = {}
     if STATUS_FILE.exists():
-        print(STATUS_FILE.read_text(encoding="utf-8"))
-    else:
-        db = TestDatabase()
-        print(
-            json.dumps(
-                {
-                    "completed_today": db.count_submitted_today(),
-                    "summary_today": db.get_summary_today(),
-                    "paused": PAUSE_FLAG.exists(),
-                    "stop_flag": STOP_FLAG.exists(),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        db.close()
+        try:
+            payload = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+    payload.update(
+        {
+            "completed_today": db.count_submitted_today(),
+            "summary_today": db.get_summary_today(),
+            "apps_tested_today": db.get_sessions_today(),
+            "paused": PAUSE_FLAG.exists(),
+            "stop_flag": STOP_FLAG.exists(),
+        }
+    )
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    db.close()
 
 
 def main() -> None:
@@ -81,7 +82,7 @@ def main() -> None:
         db = TestDatabase()
         with db._conn:
             cur = db._conn.execute(
-                "UPDATE apps SET status='active' WHERE status IN ('unavailable', 'login_blocked')"
+                "UPDATE apps SET status='active' WHERE status IN ('unavailable', 'login_blocked', 'removed_for_retention')"
             )
             print(f"Đã đặt lại {cur.rowcount} app về trạng thái active.")
         db.close()

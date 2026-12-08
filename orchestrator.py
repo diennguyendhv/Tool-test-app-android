@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from crawler import HumanAppCrawler
 from db import TestDatabase
@@ -21,6 +22,7 @@ PKG_RE = re.compile(r"^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+$")
 PAUSE_FLAG = data_dir() / "PAUSE"
 STOP_FLAG = data_dir() / "STOP"
 STATUS_FILE = data_dir() / "status.json"
+VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 
 class TestCheoOrchestrator:
@@ -66,6 +68,163 @@ class TestCheoOrchestrator:
         line = f"[{ts}] {msg}"
         self.recent_events.append(line)
         self.log.info(msg)
+
+    def _managed_installed(self) -> tuple[list[dict[str, Any]], set[str]]:
+        rows = self.db.get_app_retention_rows()
+        excluded = set(self.cfg.get("safety", {}).get("ignore_packages", []))
+        excluded.update({self.host_pkg, self.cfg["host_app"].get("my_app_package", "")})
+        try:
+            raw = self.dev.adb.shell("pm list packages")
+            installed_pkgs = {
+                line.replace("package:", "", 1).strip()
+                for line in raw.splitlines()
+                if line.strip().startswith("package:")
+            }
+        except Exception:
+            installed_pkgs = None
+        managed = [
+            row
+            for row in rows
+            if row["package_name"] not in excluded
+            and (
+                row["package_name"] in installed_pkgs
+                if installed_pkgs is not None
+                else self.dev.is_installed(row["package_name"])
+            )
+        ]
+        installed = {row["package_name"] for row in managed}
+        return managed, installed
+
+    def _enforce_retained_app_limit(self, limit: int | None = None) -> int:
+        """Keep only the highest-priority successfully tested managed apps on device."""
+        configured_limit = int(self.cfg["session"].get("max_retained_test_apps", 50))
+        limit = configured_limit if limit is None else max(0, limit)
+        managed, installed = self._managed_installed()
+        foreground_pkg, _ = self.dev.get_foreground()
+        configured_protected = set(self.cfg.get("safety", {}).get("protected_packages", []))
+        priority_packages = set(self.cfg.get("safety", {}).get("priority_packages", []))
+        protected_names = {
+            str(name).strip().casefold()
+            for name in self.cfg.get("safety", {}).get("priority_app_names", [])
+            if str(name).strip()
+        }
+        protected = (configured_protected | priority_packages) & {r["package_name"] for r in managed}
+        protected.update(
+            row["package_name"]
+            for row in managed
+            if str(row["app_name"]).strip().casefold() in protected_names
+        )
+        today = datetime.now(VN_TZ).date().isoformat()
+        protected.update(
+            row["package_name"]
+            for row in managed
+            if (row["last_success_at"] or "").startswith(today)
+        )
+        if foreground_pkg in {r["package_name"] for r in managed}:
+            protected.add(foreground_pkg)
+
+        unsuccessful = [r for r in managed if not r["has_success"] or r["status"] in ("unavailable", "login_blocked")]
+        successful = [r for r in managed if r["has_success"] and r["status"] not in ("unavailable", "login_blocked")]
+        priority_names = {
+            str(name).strip().casefold()
+            for name in self.cfg.get("safety", {}).get("priority_app_names", [])
+            if str(name).strip()
+        }
+        priority_packages = set(self.cfg.get("safety", {}).get("priority_packages", []))
+        successful.sort(
+            key=lambda r: (
+                r["package_name"] in priority_packages or r["app_name"].strip().casefold() in priority_names,
+                int(r["total_tests"] or 0),
+                r["last_success_at"] or "",
+                r["app_name"].casefold(),
+            ),
+            reverse=True,
+        )
+
+        # Preserve the currently foreground app if it belongs to the managed set.
+        protected_rows = [r for r in managed if r["package_name"] in protected]
+        keep_slots = max(0, limit - len(protected_rows))
+        keep = {r["package_name"] for r in protected_rows}
+        for row in successful:
+            if row["package_name"] in keep:
+                continue
+            if keep_slots:
+                keep.add(row["package_name"])
+                keep_slots -= 1
+
+        removals = [r for r in unsuccessful + successful if r["package_name"] not in keep]
+        if not self.cfg["session"].get("cleanup_unfinished_apps", True):
+            removals = [r for r in removals if r["has_success"]]
+
+        allow_existing = set(self.cfg.get("safety", {}).get("cleanup_allow_existing_packages", []))
+        blocked_unknown_origin = [r for r in removals if not r["installed_by_tool"] and r["package_name"] not in allow_existing]
+        eligible_removals = [r for r in removals if r not in blocked_unknown_origin]
+
+        plan_path = data_dir() / "cleanup_plan.json"
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        plan_path.write_text(
+            json.dumps(
+                {
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                    "managed_installed_count": len(managed),
+                    "retention_limit": limit,
+                    "protected_packages": sorted(protected),
+                    "blocked_unknown_install_origin": [
+                        {"package_name": row["package_name"], "app_name": row["app_name"]}
+                        for row in blocked_unknown_origin
+                    ],
+                    "candidates": [
+                        {
+                            "package_name": row["package_name"],
+                            "app_name": row["app_name"],
+                            "successful_tests": int(row["total_tests"] or 0),
+                            "last_success_at": row["last_success_at"] or "",
+                            "status": row["status"],
+                            "reason": "no_success_or_skipped"
+                            if not row["has_success"] or row["status"] in ("unavailable", "login_blocked")
+                            else "below_retention_rank",
+                        }
+                        for row in eligible_removals
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        if (eligible_removals or blocked_unknown_origin) and not self.cfg["session"].get("apply_retention_cleanup", False):
+            self._event(
+                f"Audit cần xem: {len(eligible_removals)} ứng viên có nguồn cài xác định, "
+                f"{len(blocked_unknown_origin)} app bị chặn do không rõ nguồn; chưa gỡ. Kế hoạch: {plan_path}"
+            )
+            return len(managed)
+
+        removed = 0
+        for row in eligible_removals:
+            pkg = row["package_name"]
+            if pkg == foreground_pkg:
+                self._event(f"Giữ {row['app_name']} vì đang mở; chưa thể gỡ an toàn.")
+                continue
+            try:
+                if self.dev.uninstall_app(pkg):
+                    removed += 1
+                    self.db.mark_app_status(pkg, "removed_for_retention")
+                    self._event(f"Đã gỡ {row['app_name']} ({pkg}) khỏi máy theo giới hạn giữ app test.")
+                else:
+                    self._event(f"Không gỡ được {row['app_name']} ({pkg}); Android không xác nhận thành công.")
+            except Exception as exc:
+                self._event(f"Lỗi khi gỡ {row['app_name']} ({pkg}): {exc}")
+
+        after, _ = self._managed_installed()
+        self._event(f"Kiểm tra app test trên máy: {len(after)} đang cài, giới hạn {limit}; đã gỡ {removed} app.")
+        return len(after)
+
+    def _make_room_for_install(self, package_name: str) -> bool:
+        limit = int(self.cfg["session"].get("max_retained_test_apps", 50))
+        current = self._enforce_retained_app_limit(limit=max(0, limit - 1))
+        managed, installed = self._managed_installed()
+        return current < limit and package_name not in installed
 
     def _check_control_flags(self) -> bool:
         """Return False if STOP requested; block cleanly while PAUSE exists."""
@@ -130,11 +289,87 @@ class TestCheoOrchestrator:
             time.sleep(1.2)
             self._ensure_in_host()
 
-    def _parse_visible_app_cards(self, nodes: list[UiNode]) -> list[tuple[str, str, bool, UiNode]]:
+    def _active_filter_dot_index(self, bounds: tuple[int, int, int, int]) -> int | None:
+        """Detect which of the 5 filter dots is currently filled black from a screenshot."""
+        _, y1, _, y2 = bounds
+        ym = (y1 + y2) // 2
+        dot_xs = (328, 365, 401, 439, 475)
+        try:
+            im = self.dev.screenshot_pil()
+        except Exception:
+            return None
+        means: list[float] = []
+        for dx in dot_xs:
+            if dx + 4 >= im.width or ym - 4 < 0 or ym + 4 >= im.height:
+                return None
+            vals = [
+                sum(im.getpixel((x, y))[:3]) / 3.0
+                for x in range(dx - 4, dx + 5)
+                for y in range(ym - 4, ym + 5)
+            ]
+            means.append(sum(vals) / len(vals))
+        active = min(range(len(means)), key=lambda i: means[i])
+        return active if means[active] < 90.0 else None
+
+    def _select_app_list_filter(self, label: str) -> bool:
+        """Select a TestCheo app-list filter such as 'App đã tải' or 'App cần test'."""
+        wanted_map = {
+            "app cần test": 0,
+            "app ưa thích": 2,
+            "app đã tải": 3,
+            "production": 4,
+        }
+        wanted_key = label.strip().casefold()
+        wanted_idx = wanted_map.get(wanted_key, 3 if "đã tải" in wanted_key else 0)
+
+        # App cards look like "... 4 hôm nay · 68 đã cài"; seeing them without the filter
+        # row means we scrolled past it (row is above), otherwise it is still below.
+        app_card_re = re.compile(r"\d+\s*hôm nay\s*·\s*\d+\s*đã cài")
+        row = None
+        for _ in range(45):
+            nodes = self.dev.get_nodes()
+            row = next(
+                (
+                    node
+                    for node in nodes
+                    if node.enabled
+                    and "App đã tải" in (node.content_desc or "")
+                    and "App cần test" in (node.content_desc or "")
+                    and node.bounds[1] >= 300
+                    and node.bounds[3] <= self.dev.height - 210
+                ),
+                None,
+            )
+            if row:
+                break
+            below_row = any(app_card_re.search(node.content_desc or "") for node in nodes)
+            if below_row:
+                self.dev.scroll_up(0.45)
+            else:
+                self.dev.scroll_down(0.35)
+            time.sleep(0.6)
+
+        if not row:
+            self._event(f"Không tìm thấy nút lọc '{label}' trong app TestChéo.")
+            return False
+
+        _, y1, _, y2 = row.bounds
+        ym = (y1 + y2) // 2
+        for _ in range(6):
+            active_idx = self._active_filter_dot_index(row.bounds)
+            if active_idx == wanted_idx:
+                return True
+            self.dev.tap(401, ym, jitter=0)
+            time.sleep(1.1)
+
+        self._event(f"Không chuyển được sang bộ lọc '{label}' trong app TestChéo.")
+        return False
+
+    def _parse_visible_app_cards(self, nodes: list[UiNode], allow_new_installs: bool = True) -> list[tuple[str, str, bool, UiNode]]:
         """Return (app_name, owner_name, is_installed_hint, node) for untested cards on Home."""
         cards: list[tuple[str, str, bool, UiNode]] = []
         ignore_names = {self.cfg["host_app"]["my_app_name"].lower()}
-        allow_install = bool(self.cfg["session"].get("auto_install_new", True))
+        allow_install = allow_new_installs and bool(self.cfg["session"].get("auto_install_new", True))
         seen_in_frame: set[str] = set()
         for n in nodes:
             if not (n.enabled and ("ImageView" in n.class_name or "View" in n.class_name)):
@@ -142,11 +377,15 @@ class TestCheoOrchestrator:
             desc = n.content_desc or ""
             if "\n" not in desc:
                 continue
-            if "đã cài" not in desc and "Chưa cài" not in desc and "nộp hôm nay" not in desc:
+            desc_lower = desc.casefold()
+            if not any(
+                marker in desc_lower
+                for marker in ("đã cài", "chưa cài", "có trên máy", "nộp hôm nay", "đã test hôm nay")
+            ):
                 continue
-            if "Đã test hôm nay" in desc:
+            if any(marker in desc_lower for marker in ("đã test hôm nay", "đã nộp hôm nay", "đã chấp nhận")):
                 continue
-            is_installed_hint = ("Chưa cài" not in desc) or ("Chuỗi" in desc) or ("nộp hôm nay" in desc)
+            is_installed_hint = any(marker in desc_lower for marker in ("đã cài", "có trên máy"))
             if not allow_install and not is_installed_hint:
                 continue
             x1, y1, x2, y2 = n.bounds
@@ -436,7 +675,9 @@ class TestCheoOrchestrator:
         self._event(f"Đã nộp báo cáo thành công cho {app_name}!")
         return True
 
-    def _process_opened_app_detail(self, hint_name: str, owner_name: str, dry_run: bool) -> str:
+    def _process_opened_app_detail(
+        self, hint_name: str, owner_name: str, dry_run: bool, allow_new_install: bool = True
+    ) -> str:
         """Handle one opened App Detail screen. Returns outcome string."""
         app_name = ""
         pkg = ""
@@ -467,7 +708,7 @@ class TestCheoOrchestrator:
             return "already_done"
 
         db_status = self.db.get_app_status(pkg)
-        if db_status in ("unavailable", "login_blocked"):
+        if db_status in ("unavailable", "login_blocked", "removed_for_retention"):
             self.dev.back()
             return f"skipped_{db_status}"
 
@@ -481,7 +722,7 @@ class TestCheoOrchestrator:
         install_btn = self._find_node(nodes, desc_contains="Cài đặt / Xác nhận đã cài", clickable_only=True)
         # Handle apps previously installed on another device or uninstalled earlier ("Không thấy ... trên máy này")
         if not installed_now and not install_btn:
-            if not self.cfg["session"].get("auto_install_new", True):
+            if not allow_new_install or not self.cfg["session"].get("auto_install_new", True):
                 self.dev.back()
                 return "skipped_not_installed"
             mark_uninstalled_btn = self._find_node(nodes, desc_contains="Chưa cài", clickable_only=True)
@@ -499,12 +740,17 @@ class TestCheoOrchestrator:
                 time.sleep(2.5)
                 nodes = self.dev.get_nodes()
             else:
-                if not self.cfg["session"].get("auto_install_new", True):
+                if not allow_new_install or not self.cfg["session"].get("auto_install_new", True):
                     self.dev.back()
                     return "skipped_not_installed"
                 if self.installs_this_run >= int(self.cfg["session"].get("max_installs_per_run", 40)):
                     self.dev.back()
                     return "skipped_install_limit"
+
+                if not self._make_room_for_install(pkg):
+                    self._event(f"Đã đủ {self.cfg['session'].get('max_retained_test_apps', 50)} app test trên máy; chưa cài {app_name}.")
+                    self.dev.back()
+                    return "skipped_retention_limit"
 
                 self._event(f"Mở Play Store để cài {app_name} ({pkg})...")
                 self.dev.tap_node(install_btn)
@@ -526,6 +772,8 @@ class TestCheoOrchestrator:
                     self.dev.back()
                     return "install_timeout"
 
+                self.db.mark_installed_by_tool(pkg)
+
                 # Confirm installation back inside TestChéo
                 nodes = self.dev.get_nodes()
                 confirm_btn = self._find_node(nodes, desc_contains="Cài đặt / Xác nhận đã cài", clickable_only=True)
@@ -537,6 +785,7 @@ class TestCheoOrchestrator:
         test_btn = self._find_node(nodes, desc_contains="Test app (mở app trên máy)", clickable_only=True)
         if not test_btn:
             self._event(f"Không thấy nút Test app trên {app_name} ({pkg}).")
+            self.db.record_session(pkg, 0.0, [], [], "", "", "", [], submitted=False, outcome="no_test_button")
             self.dev.back()
             return "no_test_btn"
 
@@ -566,6 +815,18 @@ class TestCheoOrchestrator:
 
         if not crawl_res.screenshot_local_path:
             self._event(f"Không chụp được ảnh hợp lệ cho {app_name} — bỏ qua.")
+            self.db.record_session(
+                package_name=pkg,
+                duration_sec=crawl_res.duration_sec,
+                visited_labels=crawl_res.visited_labels,
+                visited_activities=crawl_res.visited_activities,
+                screenshot_path=crawl_res.screenshot_local_path,
+                screenshot_dhash=crawl_res.screenshot_dhash,
+                report_text="",
+                crashes_found=crawl_res.crashes,
+                submitted=False,
+                outcome="no_screenshot",
+            )
             self._ensure_in_host()
             self.dev.back()
             return "no_screenshot"
@@ -598,12 +859,15 @@ class TestCheoOrchestrator:
         processed_this_run = 0
         seen_card_names: set[str] = set()
         empty_scrolls = 0
+        installed_first = bool(self.cfg["session"].get("prefer_installed_apps", True))
+        install_phase = not installed_first
 
         if self.cfg["device"].get("stay_awake", True):
             self.dev.stay_awake(True)
 
         self._event(f"Khởi động phiên test (Mục tiêu ngày: {daily_target} | Dry-run: {is_dry})")
         try:
+            self._enforce_retained_app_limit()
             if self.dev.is_locked():
                 self._update_status("waiting_unlock")
                 self._event("Màn hình Pixel 7a đang bị khóa — vui lòng mở khóa để tool chạy tiếp...")
@@ -615,6 +879,7 @@ class TestCheoOrchestrator:
                 self.dev.scroll_up(0.6)
                 time.sleep(0.5)
 
+            filter_applied = False
             while self._check_control_flags():
                 done_today = self.db.count_submitted_today()
                 if not is_dry and done_today >= daily_target:
@@ -627,16 +892,45 @@ class TestCheoOrchestrator:
                     break
 
                 self._go_home_tab()
+                source_filter = "App cần test" if install_phase else "App đã tải"
+                if not filter_applied:
+                    if not self._select_app_list_filter(source_filter):
+                        self._update_status("app_filter_unavailable", current_app=source_filter)
+                        break
+                    filter_applied = True
                 nodes = self.dev.get_nodes()
-                cards = self._parse_visible_app_cards(nodes)
+                cards = self._parse_visible_app_cards(nodes, allow_new_installs=install_phase)
                 # Prefer already-installed apps first, then new apps
-                cards.sort(key=lambda c: (0 if c[2] else 1))
+                priority_names = {
+                    str(name).strip().casefold()
+                    for name in self.cfg.get("safety", {}).get("priority_app_names", [])
+                    if str(name).strip()
+                }
+                cards.sort(
+                    key=lambda c: (
+                        0 if c[0].strip().casefold() in priority_names else 1,
+                        0 if c[2] else 1,
+                    )
+                )
 
                 candidate = next((c for c in cards if c[0] not in seen_card_names), None)
                 if candidate is None:
                     empty_scrolls += 1
-                    max_empty = 70 if not self.cfg["session"].get("auto_install_new", True) else 20
+                    max_empty = 20 if install_phase else 70
                     if empty_scrolls >= max_empty:
+                        if (
+                            not install_phase
+                            and self.cfg["session"].get("auto_install_new", True)
+                        ):
+                            install_phase = True
+                            filter_applied = False
+                            seen_card_names.clear()
+                            empty_scrolls = 0
+                            self._event("Đã rà hết app có sẵn trên máy; chuyển sang cài app mới nếu còn chỗ.")
+                            for _ in range(3):
+                                self.dev.scroll_up(0.6)
+                                time.sleep(0.4)
+                            continue
                         self._event("Đã cuộn hết danh sách app khả dụng trên tab Hôm nay.")
                         self._update_status("exhausted")
                         break
@@ -650,10 +944,14 @@ class TestCheoOrchestrator:
                 seen_card_names.add(app_name)
                 self._update_status("opening_app", current_app=app_name)
                 self.dev.tap_node(card_node)
-                outcome = self._process_opened_app_detail(app_name, owner_name, dry_run=is_dry)
+                outcome = self._process_opened_app_detail(
+                    app_name, owner_name, dry_run=is_dry, allow_new_install=install_phase
+                )
                 self._event(f"Kết quả {app_name}: {outcome}")
                 if outcome in ("submitted", "dry_run"):
                     processed_this_run += 1
+                    # After returning from submitting, verify filter bar is still active
+                    filter_applied = False
                 time.sleep(1.5)
         finally:
             if self.cfg["device"].get("stay_awake", True):

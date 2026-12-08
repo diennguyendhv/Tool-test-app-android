@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app_paths import data_dir
+
+VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+
+
+def _today() -> str:
+    return datetime.now(VN_TZ).date().isoformat()
 
 
 class TestDatabase:
@@ -36,7 +43,8 @@ class TestDatabase:
                     installed_at TEXT DEFAULT '',
                     last_tested_date TEXT DEFAULT '',
                     total_tests INTEGER DEFAULT 0,
-                    owner_note TEXT DEFAULT ''
+                    owner_note TEXT DEFAULT '',
+                    installed_by_tool INTEGER DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS test_sessions (
@@ -64,6 +72,9 @@ class TestDatabase:
                 );
                 """
             )
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(apps)")}
+            if "installed_by_tool" not in columns:
+                self._conn.execute("ALTER TABLE apps ADD COLUMN installed_by_tool INTEGER DEFAULT 0")
 
     def close(self) -> None:
         self._conn.close()
@@ -114,6 +125,13 @@ class TestDatabase:
                 (status, package_name),
             )
 
+    def mark_installed_by_tool(self, package_name: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE apps SET installed_by_tool = 1 WHERE package_name = ?",
+                (package_name,),
+            )
+
     def get_app_status(self, package_name: str) -> str:
         row = self._conn.execute(
             "SELECT status FROM apps WHERE package_name = ?",
@@ -122,7 +140,7 @@ class TestDatabase:
         return row["status"] if row else "active"
 
     def was_tested_today(self, package_name: str) -> bool:
-        today = date.today().isoformat()
+        today = _today()
         row = self._conn.execute(
             """
             SELECT 1 FROM test_sessions
@@ -134,12 +152,28 @@ class TestDatabase:
         return row is not None
 
     def count_submitted_today(self) -> int:
-        today = date.today().isoformat()
+        today = _today()
         row = self._conn.execute(
             "SELECT COUNT(DISTINCT package_name) AS cnt FROM test_sessions WHERE test_date = ? AND submitted = 1",
             (today,),
         ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    def get_app_retention_rows(self) -> list[dict[str, Any]]:
+        """Return app records ranked by successful test history for device cleanup."""
+        rows = self._conn.execute(
+            """
+            SELECT a.package_name, a.app_name, a.status, a.total_tests, a.installed_by_tool,
+                   a.last_tested_date,
+                   MAX(CASE WHEN s.submitted = 1 THEN s.started_at ELSE '' END) AS last_success_at,
+                   MAX(CASE WHEN s.submitted = 1 THEN 1 ELSE 0 END) AS has_success
+            FROM apps a
+            LEFT JOIN test_sessions s ON s.package_name = a.package_name
+            GROUP BY a.package_name
+            ORDER BY has_success DESC, a.total_tests DESC, last_success_at DESC, a.app_name COLLATE NOCASE
+            """
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_previous_dhashes(self, package_name: str) -> list[str]:
         rows = self._conn.execute(
@@ -160,7 +194,7 @@ class TestDatabase:
         return {r["element_sig"]: int(r["visit_count"]) for r in rows}
 
     def record_visited_elements(self, package_name: str, sigs: list[str]) -> None:
-        today = date.today().isoformat()
+        today = _today()
         with self._conn:
             for sig in sigs:
                 if not sig:
@@ -189,7 +223,7 @@ class TestDatabase:
         submitted: bool,
         outcome: str,
     ) -> None:
-        today = date.today().isoformat()
+        today = _today()
         now = datetime.now().isoformat(timespec="seconds")
         with self._conn:
             self._conn.execute(
@@ -226,7 +260,7 @@ class TestDatabase:
                 )
 
     def get_summary_today(self) -> dict[str, Any]:
-        today = date.today().isoformat()
+        today = _today()
         rows = self._conn.execute(
             """
             SELECT outcome, COUNT(*) AS cnt
@@ -237,3 +271,20 @@ class TestDatabase:
             (today,),
         ).fetchall()
         return {r["outcome"]: int(r["cnt"]) for r in rows}
+
+    def get_sessions_today(self) -> list[dict[str, Any]]:
+        today = _today()
+        rows = self._conn.execute(
+            """
+            SELECT s.package_name, COALESCE(a.app_name, s.package_name) AS app_name,
+                   MAX(s.started_at) AS last_attempt_at, MAX(s.submitted) AS submitted,
+                   COUNT(*) AS attempts, GROUP_CONCAT(DISTINCT s.outcome) AS outcomes
+            FROM test_sessions s
+            LEFT JOIN apps a ON a.package_name = s.package_name
+            WHERE s.test_date = ?
+            GROUP BY s.package_name
+            ORDER BY last_attempt_at
+            """,
+            (today,),
+        ).fetchall()
+        return [dict(row) for row in rows]

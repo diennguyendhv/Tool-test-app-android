@@ -18,6 +18,10 @@ session:
   step_delay_max: 4.0
   auto_install_new: true
   max_installs_per_run: 40
+  max_retained_test_apps: 50
+  cleanup_unfinished_apps: true
+  apply_retention_cleanup: false
+  prefer_installed_apps: true
   install_wait_timeout: 75
   dry_run: false
 
@@ -47,6 +51,12 @@ safety:
     - "com.dmtrinc.testcheo12"
     - "com.android.vending"
     - "com.google.android.photopicker"
+  protected_packages: []
+  # App trong nhóm cần ưu tiên được khai báo theo tên hoặc package.
+  # App ưu tiên cũng được bảo vệ khỏi dọn theo giới hạn giữ app.
+  priority_app_names: []
+  priority_packages: []
+  cleanup_allow_existing_packages: []
 
 screenshots:
   device_dir: "/sdcard/Pictures/TestCheo"

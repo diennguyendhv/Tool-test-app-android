@@ -104,6 +104,17 @@ class DeviceController:
         out = self.adb.shell(f"pm list packages {package_name}")
         return f"package:{package_name}" in out
 
+    def list_installed_packages(self) -> set[str]:
+        """Return package names installed for the connected Android user."""
+        return set(self.adb.list_packages())
+
+    def uninstall_app(self, package_name: str) -> bool:
+        """Uninstall one validated package and report whether Android succeeded."""
+        if not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", package_name):
+            raise ValueError(f"Invalid Android package name: {package_name!r}")
+        result = self.adb.uninstall(package_name)
+        return "success" in str(result).lower()
+
     def launch_app(self, package_name: str, activity: str = "") -> None:
         if activity:
             self.adb.shell(f"am start -n {activity}")
